@@ -1,0 +1,4 @@
+interface:
+  display_name: "Agent Fleet · 多智能体协作"
+  short_description: "跨项目分派任务、核对模型身份、管理委派权限和中断接管"
+  default_prompt: "使用 $agent-fleet 在当前项目建立协作队列，默认关闭委派，打开网页调度台。"

@@ -1,0 +1,95 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent Fleet · 协作调度台</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6fa;color:#172842;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+header{background:#13223d;color:white}header div,main{max-width:1320px;margin:auto;padding:20px 4%}header div,.row,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header b{font-size:20px;letter-spacing:-.4px}header svg{width:31px}header span{color:#c1cce1}#live{margin-left:auto;color:#65e1be}main{padding-top:32px}
+h1{font-size:26px;margin:0 auto 0 0}h2{font-size:16px;margin:0 0 16px}small,.muted,label{color:#64748b;font-size:13px}
+button,input,select,textarea{font:inherit;border:1px solid #d9e1ed;border-radius:8px;background:white;padding:8px 13px;color:inherit}
+button{cursor:pointer;font-weight:500}button:hover{border-color:#4864ec;color:#314adc}.primary,.primary:hover{background:#3658d9;color:white;border-color:#3658d9}
+.cards,.split{display:grid;gap:16px;margin:22px 0;grid-template-columns:repeat(4,1fr)}
+article,section,aside{background:white;border:1px solid #e1e6ef;border-radius:14px;padding:20px;min-width:0}
+article strong{display:block;font-size:30px;font-weight:600;line-height:1.35}article i{float:right;font-style:normal;font-weight:bold;color:var(--c);background:color-mix(in srgb,var(--c) 10%,white);border-radius:10px;padding:6px 12px;font-size:19px}
+.split{grid-template-columns:minmax(0,2.5fr) minmax(265px,1fr);align-items:start}
+nav button,.link{border:none;padding:6px 10px;color:#64748b}nav .sel{background:#edf1ff;color:#314adc}#search{min-width:0;width:155px;margin-left:auto}
+.task{display:grid;grid-template-columns:2.2fr 1.6fr 1fr 72px;gap:12px;align-items:center;padding:17px 4px;border-top:1px solid #eef1f6;font-size:13px}
+.task>*{min-width:0;overflow-wrap:anywhere}.task .link{text-align:left;color:#172842;padding:0;font-size:14px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.task .link:hover{color:#3658d9}.chip{font-size:12px;padding:4px 8px;color:#526078;background:#edf1f7;border-radius:6px}
+.running{background:#ebf0ff;color:#3553d5}.expired,.paused{color:#af5610;background:#fff2e1}.done{background:#ddf7f0;color:#067d63}
+progress{width:100%;accent-color:#3658d9;height:9px;display:block}
+.event{border-left:2px solid #dae3f6;padding:0 0 18px 18px;position:relative;overflow-wrap:anywhere}.event:before{content:"";position:absolute;width:9px;height:9px;border-radius:50%;background:#5372ee;top:7px;left:-6px;box-shadow:0 0 0 3px white}
+.event small{display:block}.event p{margin:4px 0;color:#526078;white-space:pre-wrap}
+dialog{color:inherit;border:0;border-radius:16px;width:min(560px,94vw);padding:26px;overflow-wrap:anywhere}dialog::backdrop{background:#0f1f3988}dialog label{display:block;margin:12px 0}label>*{width:100%;color:#172842;display:block;margin-top:4px}textarea{resize:vertical}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;background:#f6f8fc;padding:12px;border-radius:8px}.close{float:right}#warning{color:#ae451d}#rows{max-height:65vh;overflow:auto}#history{max-height:66vh;overflow:auto;padding-left:6px}
+@media(max-width:900px){.split{grid-template-columns:1fr}.cards{grid-template-columns:1fr 1fr}}@media(max-width:600px){article,section{padding:12px}.task{grid-template-columns:1fr 1fr}#search{width:100%}nav{gap:3px}.cards{gap:8px}article i{display:none}}
+</style>
+<header><div><svg viewBox="0 0 32 32" fill="#78e5d5"><path d="M2 22 16 2l14 20-14-7z"/><path d="m2 26 14-7 14 7-14 5z" opacity=".65"/></svg><b>Agent Fleet</b><span> / </span><span id="project"></span><small id="live">连接中</small></div></header>
+<main>
+<div class="row"><h1>协作调度台</h1><button id="policy">委派设置</button><button class="primary" id="new">＋ 新建任务</button></div>
+<p id="warning"></p><div class="cards" id="stats"></div>
+<div class="split"><section><nav id="tabs"></nav><p class="muted" id="summary"></p><div id="rows"></div></section>
+<aside><h2>调度记录</h2><div id="history"></div></aside></div>
+<small>仅本机 · 每 3 秒刷新 · 活跃按有效租约统计 · 主会话与原生模型由会话自报 · DSH 发送前校验型号</small></main>
+<dialog id="box"><button class="close" aria-label="关闭">✕</button><div id="body"></div></dialog>
+<script nonce="__TOKEN__">
+const $=id=>document.getElementById(id),esc=x=>String(x??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';')
+const modes={off:'禁止委派',native:'仅原生',dsh:'仅 DSH',both:'原生 + DSH'},kinds={main:'主会话',native:'原生子 Agent',dsh:'DSH 候选'},states={ready:'待领取',running:'执行中',done:'已交付',paused:'已暂停',expired:'待接管'}
+const verbs={add:'新建',claim:'领取',takeover:'接管',save:'进度',release:'释放',done:'交付',pause:'暂停',resume:'恢复',assign:'指派',priority:'优先级',policy:'委派策略',revoke:'撤销租约'}
+let data,tab='全部',opened='',revision,loading=false
+const opts=(map,v)=>Object.entries(map).map(([k,n])=>'<option value="'+k+'" '+(k===v?'selected':'')+'>'+n+'</option>').join('')
+const dt=ts=>new Date(ts*1000).toLocaleString('zh-CN',{hour12:false})
+const tabs=['全部','执行中','子任务','待接管','已交付']
+$('tabs').innerHTML=tabs.map(t=>'<button>'+t+'</button>').join('')+'<input id="search" placeholder="搜索任务 / 型号">'
+$('tabs').onclick=e=>{if(e.target.tagName==='BUTTON'){tab=e.target.textContent;draw()}}
+$('search').oninput=()=>data&&draw()
+function events(list,full=false){
+ return list.slice().reverse().map(e=>'<div class="event"><b>'+esc(e.id)+' '+verbs[e.action]+'</b><small>'+dt(e.ts)+'</small>'+esc(e.agent)+' '+esc(e.model)+'<p>'+esc(full?e.note:e.note.slice(0,82))+'</p></div>').join('')||'<small>暂无操作</small>'
+}
+function draw(){
+ const jobs=Object.values(data.jobs),live=jobs.filter(j=>j.state==='running'),count=k=>live.filter(j=>j.kind===k).length
+ $('project').textContent=data.project
+ $('policy').textContent='委派设置 · '+modes[data.mode]
+ $('stats').innerHTML=[['任务交付',jobs.filter(j=>j.state==='done').length+' / '+jobs.length,'✓','#007c6b'],['活跃主会话',count('main'),'◎','#3553d5'],['原生子 Agent',count('native'),'⑂','#8752c7'],['DSH 在用',count('dsh'),'◇','#c17318']].map(([s,n,i,c])=>'<article><i style="--c:'+c+'">'+i+'</i><small>'+s+'</small><strong>'+n+'</strong></article>').join('')
+ const q=$('search').value.toLowerCase()
+ const rows=jobs.filter(j=>(tab==='全部'||tab==='子任务'&&j.kind!=='main'||states[j.state]===tab)&&[j.id,j.title,j.agent,j.model,j.target,j.parent].join(' ').toLowerCase().includes(q)).sort((a,b)=>Number(a.state==='done')-Number(b.state==='done')||a.priority-b.priority)
+ document.querySelectorAll('nav button').forEach(b=>b.className=b.textContent===tab?'sel':'')
+ $('summary').textContent=rows.length+' 项任务　·　子任务并发 '+(count('native')+count('dsh'))+' / '+data.limit+'　·　点击任务调度'
+ $('rows').innerHTML=rows.map(j=>'<div class="task"><div><small>'+esc(j.id)+' · P'+j.priority+' · '+kinds[j.kind]+'</small><button class="link" data-id="'+esc(j.id)+'">'+esc(j.title)+'</button></div><div>'+(j.target?'指派 '+esc(j.target):j.agent?(j.state==='running'?'':'上次 ')+esc(j.agent)+'<br><small>'+esc(j.model)+'</small>':'未分配')+'</div><div><span class="chip '+j.state+'">'+states[j.state]+'</span><br><small>'+esc(j.wait)+'</small></div><div>'+j.progress+'%<progress max="100" value="'+j.progress+'"></progress></div></div>').join('')||'<p class="muted">暂无匹配任务</p>'
+ $('history').innerHTML=events(data.events.slice(-60))
+}
+async function refresh(){
+ if(loading)return
+ loading=true
+ try{
+ const r=await fetch('/api'),d=await r.json()
+ if(!r.ok)throw Error()
+ data=d;draw();$('live').textContent='● 同步 '+dt(d.now).split(' ').pop();$('warning').textContent=''
+ }catch{$('warning').textContent='连接中断，当前保留上次快照';$('live').textContent='离线'}finally{loading=false}
+}
+function show(html,id=''){
+ opened=id;revision=data.revision;$('body').innerHTML=html;$('box').showModal();$('box').scrollTop=0
+}
+$('box').querySelector('.close').onclick=()=>$('box').close()
+$('new').onclick=()=>show('<h2>新建任务</h2><form id="add"><label>编号<input name="id" required></label><label>目标和验收条件<textarea name="title" required rows="3"></textarea></label><label>通道<select name="kind">'+opts(kinds)+'</select></label><label>指派给会话 ID（可选，DSH 留空）<input name="target"></label><label>父任务<input name="parent"></label><label>前置任务（逗号分隔）<input name="deps"></label><label>可写相对路径（逗号分隔，留空为只读）<input name="files"></label><button class="primary">加入队列</button></form>')
+$('policy').onclick=()=>show('<h2>委派设置</h2><form id="policyForm"><label>允许通道<select name="mode">'+opts(modes,data.mode)+'</select></label><label>共享并发上限<input type="number" min="1" max="20" required name="limit" value="'+data.limit+'"></label><p>关闭通道会撤销对应租约，已发送请求无法撤回。排队后需在线会话领取，DSH 需主控显式运行。</p><button class="primary">保存设置</button></form>')
+$('rows').onclick=e=>{
+ if(!e.target.dataset.id)return;const j=data.jobs[e.target.dataset.id];if(!j)return
+ let controls=j.state==='done'?'':'<div class="row"><button data-cmd="priority">切换优先级</button>'+(j.state==='paused'?'<button data-cmd="resume">恢复</button>':'<button data-cmd="pause">暂停</button>')+'</div>'
+ if(!['done','running'].includes(j.state)&&j.kind!=='dsh')controls+='<form id="assign"><label>会话 ID（留空解除指派，保存即恢复）<input name="target" value="'+esc(j.target)+'"></label><button class="primary">保存指派</button></form>'
+ show('<h2>'+esc(j.id)+' · '+states[j.state]+'</h2><p>'+esc(j.title)+'</p><p>'+esc(j.agent)+' '+esc(j.model)+' · 第 '+j.epoch+' 轮 '+(j.until?' · 到期 '+dt(j.until):'')+'</p><small>父项 '+esc(j.parent||'无')+'　依赖 '+esc(j.deps.join(', ')||'无')+'<br>范围 '+esc(j.files.join(', ')||'只读')+'</small><pre>'+esc(j.note||'暂无成果')+'\n下一步　'+esc(j.next||'—')+'</pre>'+controls+'<hr><h2>任务历史</h2>'+events(data.events.filter(e=>e.id===j.id),true),j.id)
+}
+async function send(a){
+ try{
+ const r=await fetch('/api',{method:'POST',headers:{'X-Fleet':'__TOKEN__','Content-Type':'application/json'},body:JSON.stringify(a)})
+ if(!r.ok)throw Error((await r.json()).error||'请求失败')
+ $('box').close();await refresh()
+ }catch(e){alert(e.message)}
+}
+$('body').onclick=e=>{if(e.target.dataset.cmd)send({cmd:e.target.dataset.cmd,id:opened,revision})}
+$('body').onsubmit=e=>{
+ e.preventDefault();const f=e.target,a=Object.fromEntries(new FormData(f))
+ if(f.getAttribute('id')==='add'){for(const k of ['deps','files'])a[k]=a[k].split(/[,，]/).map(v=>v.trim()).filter(Boolean);send({...a,cmd:'add'})}
+ else if(f.id==='assign')send({...a,id:opened,cmd:'assign',revision})
+ else send({...a,cmd:'policy',revision})
+}
+refresh();setInterval(refresh,3000)
+</script></html>

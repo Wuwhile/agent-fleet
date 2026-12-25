@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.agent-fleet/
+.env
+.env.*
+*.pem
+*.key
+.credentials.yaml
