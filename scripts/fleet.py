@@ -1,10 +1,12 @@
 """Project-local cooperating worker queue, Python 3.10+."""
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -175,6 +177,129 @@ def act(s, a, now):
     return t
 
 
+
+class GitHubError(ValueError):
+    def __init__(self, message, status=0):
+        super().__init__(message)
+        self.status = status
+
+
+def gh_bin():
+    found = shutil.which("gh")
+    if found:
+        return found
+    for candidate in (
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "GitHub CLI" / "gh.exe",
+        Path.home() / "AppData/Local/Programs/GitHub CLI/gh.exe",
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    raise ValueError("未找到 gh。请先安装 GitHub CLI 并登录，不要发送密码")
+
+
+def gh_api(args, payload=None):
+    cmd = [gh_bin(), "api", *args]
+    raw = None if payload is None else json.dumps(payload)
+    err = ""
+    for attempt in range(3):
+        proc = subprocess.run(cmd, input=raw, capture_output=True, text=True, encoding="utf-8")
+        err = (proc.stderr or proc.stdout or "").strip()
+        if not proc.returncode:
+            return json.loads(proc.stdout) if proc.stdout.strip() else {}
+        transient = any(word in err.lower() for word in ("dial tcp", "timeout", "connection", "http 502", "http 503"))
+        if not transient or attempt == 2:
+            break
+        time.sleep(1 + attempt)
+    status = 404 if "HTTP 404" in err or "Not Found" in err else 409 if "HTTP 409" in err or "does not match" in err else 0
+    raise GitHubError(err or "GitHub 请求失败", status)
+
+
+def remote_path(root):
+    return root / ".agent-fleet" / "remote.json"
+
+
+def load_remote(root):
+    path = remote_path(root)
+    if not path.is_file():
+        return None
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cfg.get("repo", "")), "远程仓库格式应为 owner/repo")
+    require(cfg.get("path") and ".." not in cfg["path"] and not cfg["path"].startswith("/"), "远程路径无效")
+    require(re.fullmatch(r"[A-Za-z0-9._/-]+", cfg.get("branch", "")), "远程分支无效")
+    return cfg
+
+
+def remote_get(cfg):
+    try:
+        info = gh_api(["repos/%s/contents/%s?ref=%s" % (cfg["repo"], cfg["path"], cfg["branch"])])
+    except GitHubError as e:
+        if e.status == 404:
+            return None, None
+        raise ValueError("无法读取 GitHub 队列：" + str(e))
+    body = base64.b64decode(info["content"]).decode("utf-8")
+    return json.loads(body), info["sha"]
+
+
+def remote_put(cfg, state, sha, message):
+    payload = dict(message=message, branch=cfg["branch"],
+                   content=base64.b64encode(json.dumps(state, ensure_ascii=False, indent=2).encode("utf-8")).decode("ascii"))
+    if sha:
+        payload["sha"] = sha
+    try:
+        gh_api(["--method", "PUT", "repos/%s/contents/%s" % (cfg["repo"], cfg["path"]), "--input", "-"], payload)
+    except GitHubError as e:
+        if e.status == 409 or "sha" in str(e).lower() or "409" in str(e):
+            raise GitHubError("conflict", 409)
+        raise ValueError("无法写入 GitHub 队列：" + str(e))
+
+
+def save_local(path, state):
+    with closing(sqlite3.connect(path, timeout=5)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS fleet (id INTEGER PRIMARY KEY, body TEXT)")
+        row = db.execute("SELECT body FROM fleet WHERE id=1").fetchone()
+        blob = json.dumps(state, ensure_ascii=False)
+        if row:
+            db.execute("UPDATE fleet SET body=? WHERE id=1", (blob,))
+        else:
+            db.execute("INSERT INTO fleet VALUES (1,?)", (blob,))
+
+
+def read_local(path, root):
+    with closing(sqlite3.connect(path, timeout=5)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS fleet (id INTEGER PRIMARY KEY, body TEXT)")
+        row = db.execute("SELECT body FROM fleet WHERE id=1").fetchone()
+        return json.loads(row[0]) if row else initial(root)
+
+
+def configure_remote(root, repo, path, branch):
+    folder = root / ".agent-fleet"
+    require((folder / "queue.sqlite3").is_file(), "请先在项目根目录执行 init")
+    if repo == "off":
+        remote_path(root).unlink(missing_ok=True)
+        return dict(remote=None)
+    require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo), "远程仓库格式应为 owner/repo")
+    info = gh_api(["repos/" + repo])
+    require(info.get("private") is True, "队列仓库必须是私有仓库")
+    cfg = dict(repo=repo, path=path or "queue.json", branch=branch or info.get("default_branch") or "main")
+    remote_path(root).write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    return sync_remote(root)
+
+
+def sync_remote(root):
+    cfg = load_remote(root)
+    require(cfg, "尚未配置 GitHub 远程队列")
+    path = root / ".agent-fleet" / "queue.sqlite3"
+    require(path.is_file(), "请先在项目根目录执行 init")
+    remote, sha = remote_get(cfg)
+    if remote is None:
+        local = read_local(path, root)
+        remote_put(cfg, local, None, "Initialize fleet queue")
+        return dict(remote=cfg["repo"], revision=local["revision"], created=True)
+    save_local(path, remote)
+    return dict(remote=cfg["repo"], revision=remote["revision"], created=False)
+
+
 def transaction(root, a, now=None):
     folder = root/".agent-fleet"
     path = folder/"queue.sqlite3"
@@ -184,6 +309,29 @@ def transaction(root, a, now=None):
             (folder/".gitignore").write_text("*\n")
     else:
         require(path.is_file(), "请先在项目根目录执行 init")
+    cfg = None if a["cmd"]=="init" else load_remote(root)
+    if cfg:
+        last = None
+        for _ in range(6):
+            remote, sha = remote_get(cfg)
+            s = remote if remote is not None else read_local(path, root)
+            rev = s["revision"]
+            out = act(s, a, int(time.time()) if now is None else now)
+            save_local(path, s)
+            if s["revision"]==rev and remote is not None:
+                if a["cmd"]=="list":
+                    out = dict(out, remote=cfg["repo"]+"@"+cfg["branch"])
+                return out
+            try:
+                remote_put(cfg, s, sha, "fleet "+a["cmd"]+" "+(a.get("id") or ""))
+                if a["cmd"]=="list":
+                    out = dict(out, remote=cfg["repo"]+"@"+cfg["branch"])
+                return out
+            except GitHubError as e:
+                last = e
+                if e.status != 409:
+                    raise
+        raise ValueError("GitHub 队列冲突，请重试" + ("" if last is None else ""))
     with closing(sqlite3.connect(path, timeout=5)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("CREATE TABLE IF NOT EXISTS fleet (id INTEGER PRIMARY KEY, body TEXT)")
@@ -196,7 +344,16 @@ def transaction(root, a, now=None):
         out = act(s, a, int(time.time()) if now is None else now)
         if s["revision"] != rev:
             db.execute("UPDATE fleet SET body=? WHERE id=1", (json.dumps(s, ensure_ascii=False),))
-        return out
+    if a["cmd"]=="init":
+        cfg = load_remote(root)
+        if cfg:
+            remote, sha = remote_get(cfg)
+            if remote is None:
+                remote_put(cfg, read_local(path, root), sha, "Initialize fleet queue")
+            else:
+                save_local(path, remote)
+                out = remote
+    return out
 
 
 def run_dsh(root, args):
@@ -304,7 +461,7 @@ def main():
     p.add_argument("--agent", default=os.getenv("FLEET_AGENT",""))
     p.add_argument("--model", default=os.getenv("FLEET_MODEL",""))
     sub = p.add_subparsers(dest="cmd", required=True)
-    for cmd in ("init","list","add","policy","claim","next","check","save","done","release","run","web"):
+    for cmd in ("init","list","add","policy","claim","next","check","save","done","release","run","web","remote","sync"):
         q = sub.add_parser(cmd)
         if cmd in ("add","claim","check","save","done","release","run"):
             q.add_argument("id")
@@ -333,10 +490,24 @@ def main():
         if cmd=="web":
             q.add_argument("--port",type=int,default=0)
             q.add_argument("--open",action="store_true")
+        if cmd=="remote":
+            q.add_argument("repo", nargs="?", default="")
+            q.add_argument("--path", default="queue.json")
+            q.add_argument("--branch", default="")
     a = vars(p.parse_args())
     root = a.pop("root").resolve()
     if a["cmd"]=="web":
         return serve(root,a["port"],a["open"])
+    if a["cmd"]=="remote":
+        if not a["repo"]:
+            cfg = load_remote(root)
+            print(json.dumps(cfg or {"remote": None}, ensure_ascii=False))
+            return
+        print(json.dumps(configure_remote(root, a["repo"], a["path"], a["branch"]), ensure_ascii=False))
+        return
+    if a["cmd"]=="sync":
+        print(json.dumps(sync_remote(root), ensure_ascii=False))
+        return
     if a["cmd"]=="next":
         require(0<=a["wait"]<=1800, "等待时间范围 0–1800 秒")
         end=time.monotonic()+a["wait"]
